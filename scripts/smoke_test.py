@@ -11,6 +11,13 @@ with raw wire packets (via app.dnswire). Covers the required acceptance path:
          -> retry completes -> whole-zone commit serves new IP
   Act C  new serial + immediate interrupt -> advance past expire -> SERVFAIL
          -> retry commits + renews -> recovery with newest data
+  Act D  publish-version isolation: post-publish record/SOA edits stay
+         pending; sync transfers only the published version under the
+         published serial; republish + sync delivers the pending edits
+  Act E  manual serial edit in the SOA form publishes the whole zone
+  Act F  re-publish mid-transfer: in-flight job keeps its pinned version,
+         next sync fetches the newer published version
+  Act G  retry after interrupt re-checks the latest published version
 
 Environment:
   WEB_BASE   default http://127.0.0.1:8000
@@ -288,10 +295,174 @@ def main() -> int:
           msg["rcode"] == 0 and a_ips(msg) == ["10.0.0.100"],
           f"{msg['rcode_name']} {a_ips(msg)}")
 
+    # SERVFAIL log entries exist here; later acts reset the drill (and its log).
+    joined = "\n".join(e["msg"] for e in get_state()["log"])
+    check("event log contains 'SERVFAIL'", "SERVFAIL" in joined)
+
+    # ---------- Act D: publish-version isolation (the reported bug) ----------
+    # After publishing, further record/SOA edits must NOT leak into a transfer
+    # under the previously published serial.
+    http("POST", "/api/clock/reset", {})
+    s = get_state()
+    check("Act D state exposes published version",
+          s["published"]["serial"] == 2026120101 and s["published"]["pending_changes"] is False,
+          str(s.get("published", {}).get("serial")))
+
+    www_id = next(r["id"] for r in s["primary"]["records"] if r["name"] == "www")
+    http("POST", "/api/primary/record",
+         {"id": www_id, "name": "www", "type": "A", "data": "10.0.0.99", "ttl": 300})
+    http("POST", "/api/primary/publish", {})  # serial 2026120102 published with .99
+    s = get_state()
+    check("Act D publish snapshots whole zone",
+          s["published"]["serial"] == 2026120102
+          and any(r["name"] == "www" and r["data"] == "10.0.0.99"
+                  for r in s["published"]["records"])
+          and s["published"]["pending_changes"] is False)
+
+    # Post-publish edits: record change + SOA timer change (serial untouched).
+    http("POST", "/api/primary/record",
+         {"id": www_id, "name": "www", "type": "A", "data": "10.0.0.100", "ttl": 300})
+    http("POST", "/api/primary/soa", {"expire": 2400})  # serial unchanged -> pending
+    s = get_state()
+    check("Act D post-publish edits flagged pending",
+          s["published"]["pending_changes"] is True
+          and s["published"]["pending_records"] is True
+          and s["published"]["pending_soa"] is True)
+    check("Act D published zone untouched by pending edits",
+          s["published"]["serial"] == 2026120102
+          and s["published"]["soa"]["expire"] == 1800
+          and any(r["name"] == "www" and r["data"] == "10.0.0.99"
+                  for r in s["published"]["records"]))
+    check("Act D working copy holds the edits",
+          s["primary"]["soa"]["expire"] == 2400
+          and any(r["name"] == "www" and r["data"] == "10.0.0.100"
+                  for r in s["primary"]["records"]))
+
+    # First sync after the edits: must transfer the PUBLISHED version only.
+    http("POST", "/api/sync", {})
+    s = wait_state(lambda x: x["transfer"] and x["transfer"]["status"] == "complete",
+                   timeout=25, label="Act D transfer complete")
+    check("Act D transfer targeted published serial",
+          s["transfer"]["target_serial"] == 2026120102, str(s["transfer"]["target_serial"]))
+    check("Act D committed zone is the published version",
+          s["secondary"]["committed_serial"] == 2026120102
+          and s["secondary"]["committed_soa"]["expire"] == 1800
+          and any(r["name"] == "www" and r["data"] == "10.0.0.99"
+                  for r in s["secondary"]["committed_records"]),
+          "pending .100 / expire=2400 must NOT leak into serial .102")
+    msg = dns_query("www.example.test", 1)
+    check("Act D UDP serves published IP, not pending edit",
+          a_ips(msg) == ["10.0.0.99"], str(a_ips(msg)))
+
+    # Publish the pending edits -> next sync delivers them under the new serial.
+    http("POST", "/api/primary/publish", {})  # serial 2026120103
+    s = get_state()
+    check("Act D republish clears pending and snapshots edits",
+          s["published"]["pending_changes"] is False
+          and s["published"]["serial"] == 2026120103
+          and s["published"]["soa"]["expire"] == 2400
+          and any(r["name"] == "www" and r["data"] == "10.0.0.100"
+                  for r in s["published"]["records"]))
+    http("POST", "/api/sync", {})
+    s = wait_state(lambda x: x["transfer"] and x["transfer"]["status"] == "complete",
+                   timeout=25, label="Act D second transfer complete")
+    check("Act D second sync commits republished zone",
+          s["secondary"]["committed_serial"] == 2026120103
+          and s["secondary"]["committed_soa"]["expire"] == 2400
+          and any(r["name"] == "www" and r["data"] == "10.0.0.100"
+                  for r in s["secondary"]["committed_records"]))
+    msg = dns_query("www.example.test", 1)
+    check("Act D UDP now serves 10.0.0.100", a_ips(msg) == ["10.0.0.100"], str(a_ips(msg)))
+
+    # ---------- Act E: manual serial edit in SOA form publishes whole zone ----------
+    mail_id = next(r["id"] for r in get_state()["primary"]["records"] if r["name"] == "mail")
+    http("POST", "/api/primary/record",
+         {"id": mail_id, "name": "mail", "type": "A", "data": "10.0.0.26", "ttl": 300})
+    s = get_state()
+    check("Act E record edit pending before serial change",
+          s["published"]["pending_records"] is True)
+    http("POST", "/api/primary/soa", {"serial": 2026120200})  # manual serial -> publish
+    s = get_state()
+    check("Act E manual serial publishes whole zone",
+          s["published"]["serial"] == 2026120200
+          and s["published"]["pending_changes"] is False
+          and any(r["name"] == "mail" and r["data"] == "10.0.0.26"
+                  for r in s["published"]["records"]),
+          str(s["published"]["serial"]))
+    http("POST", "/api/sync", {})
+    s = wait_state(lambda x: x["transfer"] and x["transfer"]["status"] == "complete",
+                   timeout=25, label="Act E transfer complete")
+    check("Act E committed manual-serial zone",
+          s["secondary"]["committed_serial"] == 2026120200
+          and any(r["name"] == "mail" and r["data"] == "10.0.0.26"
+                  for r in s["secondary"]["committed_records"]))
+
+    # ---------- Act F: re-publish mid-transfer keeps the in-flight version ----------
+    http("POST", "/api/clock/reset", {})
+    www_id = next(r["id"] for r in get_state()["primary"]["records"] if r["name"] == "www")
+    http("POST", "/api/primary/record",
+         {"id": www_id, "name": "www", "type": "A", "data": "10.0.0.99", "ttl": 300})
+    http("POST", "/api/primary/publish", {})  # 2026120102
+    http("POST", "/api/sync", {})
+    wait_transfer_status({"running"})
+    http("POST", "/api/transfer/pause", {})  # freeze so the re-publish is deterministically mid-flight
+    wait_transfer_status({"paused"})
+    http("POST", "/api/primary/record",
+         {"id": www_id, "name": "www", "type": "A", "data": "10.0.0.100", "ttl": 300})
+    http("POST", "/api/primary/publish", {})  # 2026120103 published mid-transfer
+    s = get_state()
+    check("Act F in-flight job keeps original version",
+          s["transfer"]["target_serial"] == 2026120102
+          and s["transfer"]["status"] == "paused"
+          and s["published"]["serial"] == 2026120103,
+          str(s["transfer"]["target_serial"]))
+    http("POST", "/api/transfer/resume", {})
+    s = wait_state(lambda x: x["transfer"] and x["transfer"]["status"] == "complete",
+                   timeout=25, label="Act F first transfer complete")
+    check("Act F in-flight job committed original version",
+          s["secondary"]["committed_serial"] == 2026120102
+          and any(r["name"] == "www" and r["data"] == "10.0.0.99"
+                  for r in s["secondary"]["committed_records"]))
+    http("POST", "/api/sync", {})  # next sync fetches the newer published version
+    s = wait_state(lambda x: x["transfer"] and x["transfer"]["status"] == "complete",
+                   timeout=25, label="Act F follow-up transfer complete")
+    check("Act F follow-up sync commits newer published version",
+          s["secondary"]["committed_serial"] == 2026120103
+          and any(r["name"] == "www" and r["data"] == "10.0.0.100"
+                  for r in s["secondary"]["committed_records"]))
+
+    # ---------- Act G: retry after interrupt uses the latest published version ----------
+    www_id = next(r["id"] for r in get_state()["primary"]["records"] if r["name"] == "www")
+    http("POST", "/api/primary/record",
+         {"id": www_id, "name": "www", "type": "A", "data": "10.0.0.101", "ttl": 300})
+    http("POST", "/api/primary/publish", {})  # 2026120104
+    http("POST", "/api/sync", {})
+    wait_transfer_status({"running"})
+    http("POST", "/api/transfer/interrupt", {})
+    wait_transfer_status({"interrupted"})
+    # Publish an even newer version before retrying.
+    http("POST", "/api/primary/record",
+         {"id": www_id, "name": "www", "type": "A", "data": "10.0.0.102", "ttl": 300})
+    http("POST", "/api/primary/publish", {})  # 2026120105
+    http("POST", "/api/transfer/retry", {})
+    s = get_state()
+    check("Act G retry targets latest published serial",
+          s["transfer"] is not None and s["transfer"]["target_serial"] == 2026120105,
+          str(s["transfer"]["target_serial"] if s["transfer"] else None))
+    s = wait_state(lambda x: x["transfer"] and x["transfer"]["status"] == "complete",
+                   timeout=25, label="Act G retry complete")
+    check("Act G retry committed latest published version",
+          s["secondary"]["committed_serial"] == 2026120105
+          and any(r["name"] == "www" and r["data"] == "10.0.0.102"
+                  for r in s["secondary"]["committed_records"]))
+    msg = dns_query("www.example.test", 1)
+    check("Act G UDP serves retried version 10.0.0.102",
+          msg["rcode"] == 0 and a_ips(msg) == ["10.0.0.102"], str(a_ips(msg)))
+
     # ---------- log sanity ----------
     logs = get_state()["log"]
     joined = "\n".join(e["msg"] for e in logs)
-    for needle in ["核对 SOA", "整区替换", "中断", "续期", "SERVFAIL"]:
+    for needle in ["核对 SOA", "整区替换", "中断", "续期"]:
         check(f"event log contains {needle!r}", needle in joined)
 
     print(f"\n== {checks - len(failures)}/{checks} checks passed ==")

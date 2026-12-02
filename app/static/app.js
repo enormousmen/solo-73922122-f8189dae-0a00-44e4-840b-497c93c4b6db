@@ -266,6 +266,23 @@ function renderDnsResult(result) {
     </div>`;
 }
 
+function renderPubStatus(pub) {
+  const el = $("#pub-status");
+  if (!pub) {
+    el.innerHTML = "";
+    return;
+  }
+  const kinds = [];
+  if (pub.pending_records) kinds.push("记录");
+  if (pub.pending_soa) kinds.push("SOA");
+  const pill = pub.pending_changes
+    ? `<span class="pub-pill pub-pill-pending">● 有改动待发布（${kinds.join(" + ")}）</span>`
+    : `<span class="pub-pill pub-pill-clean">✓ 工作区与已发布一致</span>`;
+  el.innerHTML =
+    `${pill}<span class="pub-detail">已发布区 serial <b class="mono">${pub.serial}</b>` +
+    `（${pub.records.length} 条记录）· 同步/断传重试只取受理时最新的已发布区</span>`;
+}
+
 function renderState(s) {
   renderHealthBadge(s.secondary.health);
   $("#badge-clock").textContent = `虚拟时钟 ${s.clock.text}`;
@@ -276,15 +293,31 @@ function renderState(s) {
   renderSoaForm(s.primary.soa);
   renderPrimaryTable(s.primary.records);
 
+  const pub = s.published;
+  const pubSerial = pub ? pub.serial : null;
+  $("#st-pub-serial").textContent = pubSerial ?? "–";
+  const pendEl = $("#st-pub-pending");
+  if (pub && pub.pending_changes) {
+    const kinds = [];
+    if (pub.pending_records) kinds.push("记录");
+    if (pub.pending_soa) kinds.push("SOA");
+    pendEl.textContent = `有改动待发布（${kinds.join(" + ")}）`;
+    pendEl.className = "warn";
+  } else {
+    pendEl.textContent = "工作区与已发布一致";
+    pendEl.className = "";
+  }
+  renderPubStatus(pub);
+
   const sec = s.secondary;
   const secSerialEl = $("#st-sec-serial");
   secSerialEl.textContent = sec.committed_serial ?? "无";
   const match = $("#st-serial-match");
-  if (sec.committed_serial === s.primary.soa.serial) {
-    match.textContent = "主辅一致：同步即可续期";
+  if (sec.committed_serial === pubSerial) {
+    match.textContent = "辅区与已发布一致：同步即可续期";
     secSerialEl.className = "mono ok";
   } else {
-    match.textContent = `主区 ${s.primary.soa.serial} ≠ 辅区 ${sec.committed_serial}：需传送新区域`;
+    match.textContent = `已发布 ${pubSerial} ≠ 辅区 ${sec.committed_serial}：需传送新区域`;
     secSerialEl.className = "mono warn";
   }
 
@@ -328,11 +361,11 @@ function wireEvents() {
       mname: f.elements.mname.value.trim(),
       rname: f.elements.rname.value.trim(),
     };
-    await action("/api/primary/soa", body, "SOA 设置已应用到模拟主区");
+    await action("/api/primary/soa", body, "SOA 设置已应用（改了序列号则已一并发布整区）");
   });
 
   $("#btn-publish").addEventListener("click", () =>
-    action("/api/primary/publish", {}, "主区已发布：Serial +1"));
+    action("/api/primary/publish", {}, "已发布新版本：Serial +1，SOA 与整区记录一并快照"));
 
   // Record add / edit
   const recordForm = $("#record-form");

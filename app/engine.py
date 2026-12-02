@@ -3,15 +3,28 @@
 Models the exact behaviour requested:
 
 * The simulated *primary* zone is editable (SOA timers/serial, A/NS records).
+  Edits land in a **working copy**; nothing reaches the secondary until the
+  operator *publishes*:
+    - 「发布新版本」 bumps the serial by one and snapshots the current SOA +
+      whole zone as the **published version**;
+    - applying the SOA form with a *changed* serial also publishes the whole
+      zone (manual serial edit = publish);
+    - SOA edits that keep the serial, and record add/edit/delete, stay
+      **pending** (working copy only) until the next publish.
+* ``sync()`` / 断传重试 always check SOA against — and transfer — the **latest
+  published version accepted at that moment**, never the live working copy.
+  Publishing again while a transfer is in flight is allowed; the in-flight
+  job keeps its originally pinned snapshot.
 * A virtual clock drives SOA refresh/expire deadlines — real wall time only
   paces the simulated zone transfer chunks.
 * ``sync()`` performs the SOA serial check:
-    - primary serial == committed secondary serial  -> just renew timers;
-    - primary serial  > committed secondary serial  -> start a chunked AXFR-like
-      transfer; the staged zone is only atomically committed when every chunk
-      has arrived (whole-zone replacement + renewal);
+    - published serial == committed secondary serial  -> just renew timers;
+    - published serial  > committed secondary serial  -> start a chunked
+      AXFR-like transfer; the staged zone is only atomically committed when
+      every chunk has arrived (whole-zone replacement + renewal);
     - transfer can be paused / interrupted; an interrupted transfer discards
-      staged data and can be retried.
+      staged data and can be retried (retry re-checks the latest published
+      version at acceptance time).
 * The UDP answer path always uses the last *complete* committed zone while a
   transfer is in flight; once ``virtual_now >= expire deadline`` it returns
   SERVFAIL.
@@ -187,7 +200,7 @@ class DrillEngine:
     def __init__(self, chunk_interval: float = 0.7):
         self.lock = threading.RLock()
         self.chunk_interval = max(0.05, float(chunk_interval))
-        self.logs: deque[dict[str, Any]] = deque(maxlen=200)
+        self.logs: deque[dict[str, Any]] = deque(maxlen=500)
         self.log_seq = 0
         self.record_seq = 1
         self.generation = 0
@@ -210,7 +223,9 @@ class DrillEngine:
                 "records": [dict(r) for r in DEFAULT_RECORDS],
             }
             self.record_seq = max(r["id"] for r in DEFAULT_RECORDS) + 1
-            self.secondary = self._fresh_secondary_locked(copy.deepcopy(self.primary))
+            # The published version starts identical to the working copy.
+            self.published: dict[str, Any] = copy.deepcopy(self.primary)
+            self.secondary = self._fresh_secondary_locked(copy.deepcopy(self.published))
             self.transfer: TransferJob | None = None
             self.last_check: dict[str, Any] | None = None
             self.logs.clear()
@@ -218,7 +233,7 @@ class DrillEngine:
             self._log_locked(
                 "sys",
                 "ok",
-                f"演练就绪：主区/辅区 SOA serial 均为 {DEFAULT_SOA['serial']}，"
+                f"演练就绪：主区工作区/已发布区/辅区 SOA serial 均为 {DEFAULT_SOA['serial']}，"
                 "辅区持有上一份完整区域，UDP 5353 可直接应答。",
             )
             self._log_locked(
@@ -292,9 +307,37 @@ class DrillEngine:
             return self.snapshot()
 
     # ------------------------------------------------------------ primary edits
+    def _pending_locked(self) -> dict[str, bool]:
+        """Which parts of the working copy differ from the published version."""
+        soa_diff = self.primary["soa"] != self.published["soa"]
+        rec_diff = self.primary["records"] != self.published["records"]
+        return {"pending": soa_diff or rec_diff, "soa": soa_diff, "records": rec_diff}
+
+    def _publish_locked(self, reason: str) -> None:
+        """Snapshot the working copy as the new published version.
+
+        An in-flight transfer keeps its own pinned snapshot — publishing again
+        mid-transfer never changes what the running job delivers.
+        """
+        self.published = copy.deepcopy(self.primary)
+        serial = int(self.published["soa"]["serial"])
+        msg = (
+            f"{reason}：当前 SOA 与整区记录（{len(self.published['records'])} 条）"
+            f"一并快照为已发布区 serial={serial}。"
+        )
+        job = self.transfer
+        if job is not None and job.status in ("running", "paused"):
+            msg += (
+                f"在途任务 {job.id} 仍传送原选定版本 serial={job.target_serial}，"
+                "本次发布待其完成后由下次同步获取。"
+            )
+        self._log_locked("primary", "ok", msg)
+
     def update_soa(self, data: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
             soa = self.primary["soa"]
+            old_serial = int(soa["serial"])
+            changed: list[str] = []
             text_fields = {
                 "mname": ("MName", lambda v: self._check_domain(v)),
                 "rname": ("RName", lambda v: self._check_domain(v)),
@@ -303,7 +346,9 @@ class DrillEngine:
                 if key in data and data[key] is not None:
                     value = str(data[key]).strip()
                     validator(value)
-                    soa[key] = value
+                    if soa[key] != value:
+                        changed.append(f"{key}={value}")
+                        soa[key] = value
             int_fields = {
                 "serial": (0, 4294967295),
                 "refresh": (0, 2147483647),
@@ -311,7 +356,6 @@ class DrillEngine:
                 "expire": (0, 2147483647),
                 "minimum": (0, 2147483647),
             }
-            changed: list[str] = []
             for key, (lo, hi) in int_fields.items():
                 if key in data and data[key] is not None and str(data[key]) != "":
                     try:
@@ -323,11 +367,19 @@ class DrillEngine:
                     if soa[key] != value:
                         changed.append(f"{key}={value}")
                         soa[key] = value
-            self._log_locked(
-                "primary", "info",
-                "模拟主区 SOA 已更新：" + ("，".join(changed) if changed else "无字段变化")
-                + f"（当前 serial={soa['serial']}；定时器变更在下次整区提交/续期后对辅区生效）",
-            )
+            new_serial = int(soa["serial"])
+            if new_serial != old_serial:
+                # Manual serial edit = publish the whole zone at once.
+                self._publish_locked(
+                    f"手动改序列号并应用 SOA（serial {old_serial} → {new_serial}）"
+                )
+            else:
+                self._log_locked(
+                    "primary", "info",
+                    "模拟主区 SOA 已更新：" + ("，".join(changed) if changed else "无字段变化")
+                    + f"（serial 未变（{new_serial}），修改仅落在工作区、留待发布；"
+                    "点「发布新版本」或手动改序列号并应用后才会随整区下发）",
+                )
             return self.snapshot()
 
     @staticmethod
@@ -375,7 +427,8 @@ class DrillEngine:
                         rec.update({"name": rel, "type": rtype, "data": data, "ttl": ttl})
                         self._log_locked(
                             "primary", "info",
-                            f"主区记录已修改：{record_fqdn(rel)} {rtype} {data} TTL {ttl}（记得发布新版本使 serial 变化）",
+                            f"主区记录已修改：{record_fqdn(rel)} {rtype} {data} TTL {ttl}"
+                            "（仅工作区，留待发布；已发布区与辅区不受影响）",
                         )
                         return self.snapshot()
                 raise ValueError(f"记录 id={rid_int} 不存在")
@@ -386,7 +439,8 @@ class DrillEngine:
             )
             self._log_locked(
                 "primary", "info",
-                f"主区新增记录：{record_fqdn(rel)} {rtype} {data} TTL {ttl}（记得发布新版本使 serial 变化）",
+                f"主区新增记录：{record_fqdn(rel)} {rtype} {data} TTL {ttl}"
+                "（仅工作区，留待发布；已发布区与辅区不受影响）",
             )
             return self.snapshot()
 
@@ -401,7 +455,8 @@ class DrillEngine:
                     removed = self.primary["records"].pop(i)
                     self._log_locked(
                         "primary", "warn",
-                        f"主区记录已删除：{record_fqdn(removed['name'])} {removed['type']} {removed['data']}",
+                        f"主区记录已删除：{record_fqdn(removed['name'])} {removed['type']} {removed['data']}"
+                        "（仅工作区，留待发布）",
                     )
                     return self.snapshot()
             raise ValueError(f"记录 id={rid} 不存在")
@@ -411,10 +466,7 @@ class DrillEngine:
             old = int(self.primary["soa"]["serial"])
             new = (old + 1) & 0xFFFFFFFF
             self.primary["soa"]["serial"] = new
-            self._log_locked(
-                "primary", "ok",
-                f"主区发布新版本：SOA serial {old} → {new}。现在发起同步即可触发完整区域传送。",
-            )
+            self._publish_locked(f"发布新版本：SOA serial {old} → {new}")
             return self.snapshot()
 
     # ------------------------------------------------------------- SOA / sync
@@ -429,26 +481,33 @@ class DrillEngine:
         return HEALTH_SERVING
 
     def sync(self) -> dict[str, Any]:
-        """SOA serial check + renewal / transfer start."""
+        """SOA serial check + renewal / transfer start.
+
+        The check is always made against the **latest published version**
+        accepted right now — never against the editable working copy, so
+        post-publish edits can never leak into a transfer under the
+        previously published serial.
+        """
         with self.lock:
             job = self.transfer
             if job is not None and job.status in ("running", "paused"):
                 self._log_locked("sync", "warn", "已有传送任务进行中，本次同步不重复发起。")
                 return {"action": "busy", "transfer": job.to_dict()}
 
-            p_serial = int(self.primary["soa"]["serial"])
+            p_serial = int(self.published["soa"]["serial"])
             committed = self.secondary["committed"]
             c_serial = int(committed["serial"]) if committed else None
             self.last_check = {
                 "at": self.now,
                 "text": vt_text(self.now),
-                "primary_serial": p_serial,
+                "published_serial": p_serial,
                 "secondary_serial": c_serial,
                 "result": None,
             }
             self._log_locked(
                 "sync", "info",
-                f"核对 SOA 序列号：主区={p_serial}，辅区已提交={c_serial}。",
+                f"核对 SOA 序列号（以受理时最新已发布区为准）：已发布={p_serial}，"
+                f"辅区已提交={c_serial}。",
             )
 
             if c_serial is not None and p_serial == c_serial:
@@ -464,7 +523,7 @@ class DrillEngine:
             self.last_check["result"] = "primary-older"
             self._log_locked(
                 "sync", "warn",
-                f"主区 serial={p_serial} 小于辅区 serial={c_serial}，演练不做回滚，仅记录。",
+                f"已发布 serial={p_serial} 小于辅区 serial={c_serial}，演练不做回滚，仅记录。",
             )
             return {"action": "primary-older"}
 
@@ -476,16 +535,24 @@ class DrillEngine:
         self.secondary["expires_at"] = now + int(soa["expire"])
         self._log_locked(
             "sync", "ok",
-            f"主辅 SOA 序列号相同（{soa['serial']}）→ 核对通过，按 refresh/expire 续期："
+            f"已发布区与辅区 SOA 序列号相同（{soa['serial']}）→ 核对通过，按 refresh/expire 续期："
             f"refresh 截止 {vt_text(self.secondary['refresh_deadline'])}，"
             f"expire 截止 {vt_text(self.secondary['expires_at'])}"
             f"（+{format_duration(soa['expire'])}）。",
         )
 
     def _start_transfer_locked(self, target_serial: int) -> TransferJob:
-        snapshot_zone = copy.deepcopy(self.primary)
+        # Pin a deep snapshot of the *published* version at acceptance time.
+        # Later working-copy edits — and even a newer publish — cannot leak
+        # into this job; it will deliver exactly this version.
+        snapshot_zone = copy.deepcopy(self.published)
         job = TransferJob(self.generation, target_serial, snapshot_zone, self.chunk_interval)
         self.transfer = job
+        self._log_locked(
+            "sync", "info",
+            f"已发布 serial={target_serial} 高于辅区 → 锁定受理时已发布区快照"
+            f"（{len(snapshot_zone['records'])} 条记录），启动分块整区传送。",
+        )
         thread = threading.Thread(target=self._transfer_worker, args=(job,), name="axfr-sim", daemon=True)
         job.thread = thread
         thread.start()
@@ -539,7 +606,11 @@ class DrillEngine:
                 return self.sync()
             if job.status not in ("interrupted", "failed"):
                 raise ValueError(f"任务状态为 {job.status}，无需重试；请直接发起 SOA 同步")
-            self._log_locked("xfer", "info", f"重试断传（旧任务 {job.id} 状态 {job.status}，重新核对并传送）。")
+            self._log_locked(
+                "xfer", "info",
+                f"重试断传（旧任务 {job.id} 状态 {job.status}）："
+                "以受理时最新已发布区重新核对 SOA 并传送。",
+            )
             return self.sync()
 
     # ------------------------------------------------------------- transfer worker
@@ -572,6 +643,17 @@ class DrillEngine:
                 if job.interrupt_event.wait(job.interval):
                     self._finish_interrupted(job)
                     return
+
+                # A pause requested during the pace-wait must still freeze
+                # progress before this chunk is delivered.
+                while not job.resume_gate.is_set():
+                    with self.lock:
+                        if job.status != "paused":
+                            job.status = "paused"
+                    if job.interrupt_event.wait(0.2):
+                        self._finish_interrupted(job)
+                        return
+                    job.resume_gate.wait(0.2)
 
                 if job.generation != self.generation:
                     return
@@ -698,10 +780,19 @@ class DrillEngine:
             sec = self.secondary
             committed = sec["committed"]
             health = self._health_locked()
+            pending = self._pending_locked()
             return {
                 "zone": ZONE,
                 "clock": {"now": self.now, "text": vt_text(self.now)},
                 "primary": copy.deepcopy(self.primary),
+                "published": {
+                    "serial": int(self.published["soa"]["serial"]),
+                    "soa": copy.deepcopy(self.published["soa"]),
+                    "records": copy.deepcopy(self.published["records"]),
+                    "pending_changes": pending["pending"],
+                    "pending_soa": pending["soa"],
+                    "pending_records": pending["records"],
+                },
                 "secondary": {
                     "committed_serial": committed["serial"] if committed else None,
                     "committed_soa": copy.deepcopy(committed["soa"]) if committed else None,
